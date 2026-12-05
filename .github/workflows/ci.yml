@@ -1,0 +1,19 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [master]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt flake8
+      - run: flake8 app.py --select=E9,F63,F7,F82
+      - run: python -m py_compile app.py
+      - name: Import check (catches missing system libs like libxcb)
+        run: python -c "import cv2, insightface, onnxruntime"
