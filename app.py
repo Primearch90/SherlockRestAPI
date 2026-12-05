@@ -200,7 +200,7 @@ def enrich():
                             parts = [p for p in parsed.path.strip("/").split("/") if p]
                             if parts:
                                 cand = parts[0].replace("@", "")
-                                if 3 <= len(cand) <= 30 and re.match(r"^[a-zA-Z0-9_.+]$", cand):
+                                if 3 <= len(cand) <= 30 and re.match(r"^[a-zA-Z0-9_.+]+$", cand):
                                     usernames.add(cand)
         except Exception:
             continue
