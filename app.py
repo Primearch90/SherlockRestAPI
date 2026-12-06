@@ -19,13 +19,14 @@ from PIL import Image
 
 app = Flask(__name__)
 
-# Initialize InsightFace with high-precision antelopev2 model (pre-cached in /root/.insightface/models/antelopev2/)
-INSIGHTFACE_ROOT = os.environ.get(
-    "INSIGHTFACE_ROOT",
-    "/root/.insightface" if os.path.isdir("/root/.insightface/models/antelopev2") else os.path.expanduser("~/.insightface"),
+# Initialize InsightFace with high-precision antelopev2 model (detection + recognition only)
+print("Loading InsightFace antelopev2 model (detection + recognition)...")
+face_app = FaceAnalysis(
+    name="antelopev2",
+    root="/root/.insightface",
+    allowed_modules=["detection", "recognition"],
+    providers=["CPUExecutionProvider"],
 )
-print(f"Loading InsightFace antelopev2 model from {INSIGHTFACE_ROOT}...")
-face_app = FaceAnalysis(name="antelopev2", root=INSIGHTFACE_ROOT, providers=["CPUExecutionProvider"])
 face_app.prepare(ctx_id=-1, det_size=(640, 640))
 print("InsightFace antelopev2 model loaded successfully.")
 
