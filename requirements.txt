@@ -3,6 +3,7 @@ gunicorn>=21.2.0
 requests>=2.31.0
 beautifulsoup4>=4.12.0
 sherlock-project>=0.14.3
+maigret>=0.6.7
 insightface>=0.7.3
 onnxruntime>=1.16.0
 opencv-python-headless>=4.8.0
