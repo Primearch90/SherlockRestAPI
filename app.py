@@ -473,59 +473,67 @@ def download_image_as_cv2(url, timeout=6):
         return None
 
 
-def get_largest_face_embedding(img_bgr, min_det_score=0.75):
-    """Detects faces above min_det_score and extracts the normalized 512-d vector for the largest face."""
-    if img_bgr is None:
+MIN_DET_SCORE = 0.65
+MIN_SIMILARITY = 0.45
+CROP_MARGIN = 0.15
+CROP_JPEG_QUALITY = 95
+
+
+def decode_image_bytes(data):
+    """Decodes raw image bytes to OpenCV BGR, or None."""
+    try:
+        pil_image = Image.open(io.BytesIO(data)).convert("RGB")
+        return cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
+    except Exception:
         return None
-    faces = face_app.get(img_bgr)
+
+
+def valid_faces_in(img_bgr):
+    """Runs the global antelopev2 instance and drops detections with det_score < MIN_DET_SCORE."""
+    if img_bgr is None:
+        return []
+    faces = face_app.get(img_bgr) or []
+    return [f for f in faces if float(f.det_score) >= MIN_DET_SCORE]
+
+
+def crop_face_jpeg(img_bgr, bbox, margin=CROP_MARGIN, quality=CROP_JPEG_QUALITY):
+    """Tight crop around bbox with a relative margin, clamped to image bounds, as JPEG bytes."""
+    h, w = img_bgr.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+    mx, my = (x2 - x1) * margin, (y2 - y1) * margin
+    x1, y1 = max(0, int(np.floor(x1 - mx))), max(0, int(np.floor(y1 - my)))
+    x2, y2 = min(w, int(np.ceil(x2 + mx))), min(h, int(np.ceil(y2 + my)))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    ok, buf = cv2.imencode(
+        ".jpg", img_bgr[y1:y2, x1:x2], [int(cv2.IMWRITE_JPEG_QUALITY), quality]
+    )
+    return buf.tobytes() if ok else None
+
+
+def extract_primary_face(img_bgr):
+    """Returns (normed_embedding, cropped_face_jpeg_bytes) for the highest-confidence face, or None."""
+    valid_faces = valid_faces_in(img_bgr)
+    if not valid_faces:
+        return None
+    primary = max(valid_faces, key=lambda f: float(f.det_score))
+    crop = crop_face_jpeg(img_bgr, primary.bbox)
+    if crop is None:
+        return None
+    return primary.normed_embedding, crop
+
+
+def compare_candidate(candidate_url, query_embedding):
+    """Downloads a candidate image and returns its best face similarity, or None if it has no valid face."""
+    faces = valid_faces_in(download_image_as_cv2(candidate_url, timeout=5))
     if not faces:
         return None
-
-    confident_faces = [
-        f for f in faces if float(getattr(f, "det_score", 0.0)) >= min_det_score
-    ]
-    if not confident_faces:
-        return None
-
-    largest_face = max(
-        confident_faces,
-        key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
-    )
-    embedding = largest_face.embedding
-    norm = np.linalg.norm(embedding)
-    if norm == 0:
-        return None
-    return embedding / norm
-
-
-def compare_candidate(candidate_url, source_embedding):
-    """Downloads candidate thumbnail, extracts face embedding, and returns similarity score."""
-    cand_img = download_image_as_cv2(candidate_url, timeout=5)
-    cand_embedding = get_largest_face_embedding(cand_img)
-
-    if cand_embedding is None:
-        return {
-            "thumbnail_url": candidate_url,
-            "face_detected": False,
-            "similarity_score": 0.0,
-            "tier": "none",
-        }
-
-    cos_sim = float(np.dot(source_embedding, cand_embedding))
-    percentage = round(max(0.0, min(100.0, cos_sim * 100)), 1)
-
-    if percentage >= 86.0:
-        tier = "high"
-    elif percentage >= 76.0:
-        tier = "medium"
-    else:
-        tier = "low"
-
+    similarity = max(float(np.dot(query_embedding, f.normed_embedding)) for f in faces)
     return {
         "thumbnail_url": candidate_url,
         "face_detected": True,
-        "similarity_score": percentage,
-        "tier": tier,
+        "similarity": similarity,
+        "similarity_score": round(max(0.0, min(100.0, similarity * 100)), 1),
     }
 
 
@@ -732,26 +740,70 @@ def health_check():
 # ==========================================
 # 1. BIOMETRIC FACIAL RECOGNITION ENDPOINT
 # ==========================================
+def _load_query_image():
+    """Query image from multipart upload ('image'), or JSON source_image_url."""
+    if "image" in request.files:
+        return decode_image_bytes(request.files["image"].read())
+    data = request.get_json(silent=True) or {}
+    if data.get("source_image_url"):
+        return download_image_as_cv2(data["source_image_url"], timeout=10)
+    return None
+
+
+@app.route("/crop-face", methods=["POST"])
+def crop_face():
+    """
+    Accepts a multipart 'image' upload or JSON {"source_image_url": ...}.
+    Returns the tight face crop (JPEG, base64) to send to the reverse-image search provider
+    instead of the full image, so clothing and backgrounds are never searched.
+    """
+    import base64
+
+    result = extract_primary_face(_load_query_image())
+    if result is None:
+        return jsonify({"face_detected": False, "error": "No face could be identified in the uploaded image."}), 200
+    embedding, crop = result
+    return jsonify({
+        "face_detected": True,
+        "embedding": [float(x) for x in embedding],
+        "cropped_face_jpeg_base64": base64.b64encode(crop).decode("ascii"),
+    })
+
+
 @app.route("/verify-face", methods=["POST"])
 def verify_face():
     """
-    Accepts:
+    Accepts JSON:
     {
-      "source_image_url": "https://...",
-      "candidate_urls": ["https://thumb1.jpg", "https://thumb2.jpg", ...]
+      "source_image_url": "https://...",   # or "embedding": [512 floats] from /crop-face
+      "candidate_urls": ["https://thumb1.jpg", ...]
     }
+    or multipart with 'image' plus a JSON-encoded 'candidate_urls' form field.
+    Returns only candidates whose best face has cosine similarity >= 0.45, highest first.
     """
     data = request.get_json(silent=True) or {}
-    source_url = data.get("source_image_url")
-    candidate_urls = data.get("candidate_urls", [])
+    candidate_urls = data.get("candidate_urls")
+    if candidate_urls is None and request.form.get("candidate_urls"):
+        try:
+            candidate_urls = json.loads(request.form["candidate_urls"])
+        except ValueError:
+            candidate_urls = None
+    if not isinstance(candidate_urls, list):
+        candidate_urls = []
 
-    if not source_url:
-        return jsonify({"error": "source_image_url is required"}), 400
+    query_embedding = None
+    if isinstance(data.get("embedding"), list) and len(data["embedding"]) == 512:
+        query_embedding = np.asarray(data["embedding"], dtype=np.float32)
+        norm = np.linalg.norm(query_embedding)
+        query_embedding = query_embedding / norm if norm else None
+    else:
+        if "image" not in request.files and not data.get("source_image_url"):
+            return jsonify({"error": "source_image_url, embedding or image is required"}), 400
+        result = extract_primary_face(_load_query_image())
+        if result is not None:
+            query_embedding = result[0]
 
-    source_img = download_image_as_cv2(source_url, timeout=10)
-    source_embedding = get_largest_face_embedding(source_img)
-
-    if source_embedding is None:
+    if query_embedding is None:
         return jsonify({
             "face_detected": False,
             "error": "No face could be identified in the uploaded image.",
@@ -759,24 +811,25 @@ def verify_face():
         }), 200
 
     results = []
-    candidates_to_process = candidate_urls[:30]
-
     with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = {
-            executor.submit(compare_candidate, url, source_embedding): url
-            for url in candidates_to_process
-        }
+        futures = [
+            executor.submit(compare_candidate, url, query_embedding)
+            for url in candidate_urls[:30]
+            if isinstance(url, str)
+        ]
         for future in as_completed(futures):
             try:
-                results.append(future.result())
+                r = future.result()
             except Exception:
-                pass
+                continue
+            if r is not None and r["similarity"] >= MIN_SIMILARITY:
+                results.append(r)
 
-    results.sort(key=lambda m: m["similarity_score"], reverse=True)
+    results.sort(key=lambda m: m["similarity"], reverse=True)
 
     return jsonify({
         "face_detected": True,
-        "total_processed": len(results),
+        "total_processed": len(candidate_urls[:30]),
         "matches": results,
     })
 
