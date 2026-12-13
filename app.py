@@ -1,11 +1,13 @@
 import csv
 import glob
+import hmac
 import io
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -28,17 +30,42 @@ face_app = FaceAnalysis(
     providers=["CPUExecutionProvider"],
 )
 face_app.prepare(ctx_id=-1, det_size=(640, 640))
+FACE_LOCK = threading.Lock()
 print("InsightFace antelopev2 model loaded successfully.")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": USER_AGENT})
+REQUEST_HEADERS = {"User-Agent": USER_AGENT}
 
-EMAIL_REGEX = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+EMAIL_REGEX = re.compile(
+    r"\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,12}\b"
+)
+IGNORED_EMAIL_DOMAINS = {
+    "example.com",
+    "example.org",
+    "example.net",
+    "sentry.io",
+    "wixpress.com",
+    "schema.org",
+    "w3.org",
+    "yourdomain.com",
+    "email.com",
+}
 USERNAME_REGEX = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9._+-]{1,28}[a-zA-Z0-9])?$")
+
+
+@app.before_request
+def authenticate_worker_request():
+    if request.path == "/":
+        return None
+    expected = os.environ.get("REPORT_WORKER_TOKEN", "").strip()
+    if not expected:
+        return None
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:], expected):
+        return jsonify({"error": "Unauthorized"}), 401
 
 SOCIAL_DOMAINS = {
     # Major Social & Microblogging
@@ -460,10 +487,10 @@ def extract_username_from_url(url: str) -> str | None:
     return _valid_username(first)
 
 
-def download_image_as_cv2(url, timeout=6):
+def download_image_as_cv2(url, timeout=4):
     """Downloads an image from a URL and converts it to OpenCV BGR format."""
     try:
-        resp = SESSION.get(url, timeout=timeout)
+        resp = requests.get(url, headers=REQUEST_HEADERS, timeout=timeout)
         if resp.status_code != 200:
             return None
         pil_image = Image.open(io.BytesIO(resp.content)).convert("RGB")
@@ -489,10 +516,11 @@ def decode_image_bytes(data):
 
 
 def valid_faces_in(img_bgr):
-    """Runs the global antelopev2 instance and drops detections with det_score < MIN_DET_SCORE."""
+    """Runs the global antelopev2 instance thread-safely and drops detections with det_score < MIN_DET_SCORE."""
     if img_bgr is None:
         return []
-    faces = face_app.get(img_bgr) or []
+    with FACE_LOCK:
+        faces = face_app.get(img_bgr) or []
     return [f for f in faces if float(f.det_score) >= MIN_DET_SCORE]
 
 
@@ -523,9 +551,17 @@ def extract_primary_face(img_bgr):
     return primary.normed_embedding, crop
 
 
+def tier_for_similarity(similarity: float) -> str:
+    if similarity >= 0.65:
+        return "high"
+    if similarity >= 0.52:
+        return "medium"
+    return "low"
+
+
 def compare_candidate(candidate_url, query_embedding):
     """Downloads a candidate image and returns its best face similarity, or None if it has no valid face."""
-    faces = valid_faces_in(download_image_as_cv2(candidate_url, timeout=5))
+    faces = valid_faces_in(download_image_as_cv2(candidate_url, timeout=4))
     if not faces:
         return None
     similarity = max(float(np.dot(query_embedding, f.normed_embedding)) for f in faces)
@@ -534,6 +570,7 @@ def compare_candidate(candidate_url, query_embedding):
         "face_detected": True,
         "similarity": similarity,
         "similarity_score": round(max(0.0, min(100.0, similarity * 100)), 1),
+        "tier": tier_for_similarity(similarity),
     }
 
 
@@ -545,11 +582,11 @@ def _run_sherlock(username: str):
         csv_path = os.path.join(tmpdir, f"{username}.csv")
         try:
             subprocess.run(
-                ["sherlock", username, "--folderoutput", tmpdir, "--csv", "--timeout", "5"],
+                ["sherlock", username, "--folderoutput", tmpdir, "--csv", "--timeout", "4"],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=25,
+                timeout=20,
             )
             if os.path.exists(csv_path):
                 with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -648,9 +685,9 @@ def _run_maigret(username: str, scan_mode: str):
             "-n",
             "150",
             "--timeout",
-            "5",
+            "4",
         ]
-        if scan_mode != "fast":
+        if scan_mode == "deep":
             cmd.append("-a")
 
         try:
@@ -659,7 +696,7 @@ def _run_maigret(username: str, scan_mode: str):
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=45,
+                timeout=25,
             )
         except subprocess.TimeoutExpired:
             warnings.append(f"Maigret timed out for @{username}; using any partial results.")
@@ -810,12 +847,12 @@ def verify_face():
             "matches": [],
         }), 200
 
+    candidates = [url for url in candidate_urls[:60] if isinstance(url, str)]
     results = []
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         futures = [
             executor.submit(compare_candidate, url, query_embedding)
-            for url in candidate_urls[:30]
-            if isinstance(url, str)
+            for url in candidates
         ]
         for future in as_completed(futures):
             try:
@@ -829,9 +866,60 @@ def verify_face():
 
     return jsonify({
         "face_detected": True,
-        "total_processed": len(candidate_urls[:30]),
+        "total_processed": len(candidates),
         "matches": results,
     })
+
+
+def _valid_email(candidate: str) -> str | None:
+    email = candidate.strip().lower().rstrip(".,;:")
+    if "@" not in email:
+        return None
+    domain = email.rsplit("@", 1)[1]
+    if domain in IGNORED_EMAIL_DOMAINS:
+        return None
+    if email.endswith(IGNORED_FILE_SUFFIXES):
+        return None
+    return email
+
+
+def _scrape_url(url: str):
+    found_emails = set()
+    found_usernames = set()
+    direct_uname = extract_username_from_url(url)
+    if direct_uname:
+        found_usernames.add(direct_uname)
+
+    try:
+        resp = requests.get(url, headers=REQUEST_HEADERS, timeout=5)
+        if resp.status_code != 200:
+            return found_emails, found_usernames
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        for a in soup.find_all("a", href=True):
+            href_raw = a["href"].strip()
+            if href_raw.lower().startswith("mailto:"):
+                raw_addr = href_raw[7:].split("?")[0]
+                for match in EMAIL_REGEX.findall(raw_addr):
+                    valid_email = _valid_email(match)
+                    if valid_email:
+                        found_emails.add(valid_email)
+                continue
+            href = urllib.parse.urljoin(url, href_raw)
+            extracted = extract_username_from_url(href)
+            if extracted:
+                found_usernames.add(extracted)
+
+        for tag in soup(["script", "style", "noscript", "template"]):
+            tag.decompose()
+        visible_text = soup.get_text(" ", strip=True)
+        for match in EMAIL_REGEX.findall(visible_text):
+            valid_email = _valid_email(match)
+            if valid_email:
+                found_emails.add(valid_email)
+    except Exception:
+        pass
+    return found_emails, found_usernames
 
 
 # ==========================================
@@ -841,12 +929,12 @@ def verify_face():
 def enrich():
     """
     Accepts:
-    { "urls": ["https://site1.com", "https://site2.com"], "scan_mode": "full" | "fast" }
+    { "urls": ["https://site1.com", "https://site2.com"], "scan_mode": "full" | "fast" | "deep" }
     Returns scraped emails, usernames, claimed social profiles, warnings, and total_profiles_found.
     """
     data = request.get_json(silent=True) or {}
-    urls = data.get("urls", [])
-    scan_mode = str(data.get("scan_mode") or "full").strip().lower()
+    urls = [u for u in (data.get("urls") or [])[:10] if isinstance(u, str) and u.strip()]
+    scan_mode = str(data.get("scan_mode") or "fast").strip().lower()
 
     emails = set()
     usernames = set()
@@ -857,28 +945,11 @@ def enrich():
             if valid:
                 usernames.add(valid)
 
-    for url in urls[:10]:
-        if not isinstance(url, str):
-            continue
-        direct_uname = extract_username_from_url(url)
-        if direct_uname:
-            usernames.add(direct_uname)
-
-        try:
-            resp = SESSION.get(url, timeout=6)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, "html.parser")
-                for match in EMAIL_REGEX.findall(resp.text):
-                    if not match.lower().endswith((".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif")):
-                        emails.add(match.lower())
-
-                for a in soup.find_all("a", href=True):
-                    href = urllib.parse.urljoin(url, a["href"])
-                    extracted = extract_username_from_url(href)
-                    if extracted:
-                        usernames.add(extracted)
-        except Exception:
-            continue
+    if urls:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            for e_set, u_set in executor.map(_scrape_url, urls):
+                emails.update(e_set)
+                usernames.update(u_set)
 
     raw_profiles = []
     warnings = []
